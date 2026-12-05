@@ -275,27 +275,39 @@ def download_catastro_construcciones(aoi_geometry, output_path=None, local_gpkg_
     return gdf_filtered
 
 
-def lee_filter(img, mask, window_size=5):
-    """Filtro Lee para reduccion de speckle en imagenes SAR."""
+def lee_filter(img, mask, window_size=5, enl=4.4):
+    """Filtro Lee estándar para reducción de speckle en imágenes SAR (escala lineal).
+
+    En cada ventana compara la variación local con la esperada solo por speckle
+    (Cu = 1/sqrt(ENL)): en zonas homogéneas suaviza hacia la media local y en
+    bordes/objetos conserva el valor original. Las estadísticas locales usan solo
+    píxeles válidos, de modo que las zonas enmascaradas no alteran el resultado.
+
+    Args:
+        img: imagen en escala lineal
+        mask: 1 = píxel válido
+        window_size: tamaño de la ventana (píxeles)
+        enl: número equivalente de looks (Sentinel-1 IW GRD alta resolución ≈ 4.4)
+    """
     valid_mask = (mask == 1) & np.isfinite(img) & (img > 0)
-    img_copy = img.copy()
-    img_copy[~valid_mask] = np.nan
-    
-    img_mean = uniform_filter(np.nan_to_num(img_copy), size=window_size, mode='constant')
-    img_sqr_mean = uniform_filter(np.nan_to_num(img_copy**2), size=window_size, mode='constant')
-    img_variance = np.maximum(img_sqr_mean - img_mean**2, 0)
-    
-    img_std = np.sqrt(img_variance)
-    mean_std = img_std.mean()
-    img_mean = np.where(img_mean == 0, 1e-10, img_mean)
-    
-    cu = mean_std / (img_mean + 1e-10)
-    weight_denominator = np.where(1 + cu**2 == 0, 1e-10, 1 + cu**2)
-    weight = np.clip(1 - (cu**2) / weight_denominator, 0, 1)
-    
-    img_filtered = img_mean + weight * (img_copy - img_mean)
-    img_filtered[~valid_mask] = np.nan
-    
+    valid = valid_mask.astype(np.float64)
+    vals = np.where(valid_mask, img, 0.0).astype(np.float64)
+
+    # Media y media de cuadrados locales solo con píxeles válidos
+    n = uniform_filter(valid, size=window_size, mode='constant')
+    n_safe = np.where(n > 0, n, 1.0)
+    local_mean = uniform_filter(vals, size=window_size, mode='constant') / n_safe
+    local_sq = uniform_filter(vals**2, size=window_size, mode='constant') / n_safe
+    local_var = np.maximum(local_sq - local_mean**2, 0)
+
+    # Peso: 0 en zona homogénea (solo speckle), 1 donde la variación supera al speckle
+    cu2 = 1.0 / enl
+    ci2 = local_var / np.maximum(local_mean**2, 1e-20)
+    weight = np.clip(1 - cu2 / np.maximum(ci2, 1e-20), 0, 1)
+
+    img_filtered = local_mean + weight * (vals - local_mean)
+    img_filtered = np.where(valid_mask, img_filtered, np.nan).astype(np.float32)
+
     return img_filtered
 
 
