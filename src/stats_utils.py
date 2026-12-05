@@ -66,11 +66,20 @@ def create_intersections(new_urban_path, sac_path, reserva_path, eep_path, outpu
                 except (PermissionError, OSError) as e:
                     print(f"⚠️ No se pudo eliminar el archivo temporal {lp}: {e}. Continuando...")
 
-    gdf_inter = pd.concat([
-        gpd.overlay(gdf_newurban, gdf_sac, how="intersection"),
-        gpd.overlay(gdf_newurban, gdf_res, how="intersection"),
-        gpd.overlay(gdf_newurban, gdf_eep, how="intersection")
-    ], ignore_index=True)
+    # Disolver SAC + Reserva + EEP en una sola área protegida antes de intersectar.
+    # Las capas se superponen entre sí (y EEP tiene rasgos superpuestos internamente);
+    # intersectar cada capa por separado y concatenar contaba la misma área varias veces.
+    protegidas = pd.concat(
+        [gdf_sac.geometry, gdf_res.geometry, gdf_eep.geometry], ignore_index=True
+    ).make_valid().union_all()
+    gdf_protegidas = gpd.GeoDataFrame(geometry=[protegidas], crs=gdf_newurban.crs)
+
+    gdf_inter = gpd.overlay(gdf_newurban, gdf_protegidas, how="intersection")
+
+    # Marcar a qué capa(s) pertenece cada pedazo (informativo; no se suma por capa)
+    if len(gdf_inter) > 0:
+        for nombre, capa in [("en_sac", gdf_sac), ("en_reserva", gdf_res), ("en_eep", gdf_eep)]:
+            gdf_inter[nombre] = gdf_inter.intersection(capa.make_valid().union_all()).area > 0
 
     gdf_inter.to_file(os.path.join(output_dir, f"{base_name}_intersections.geojson"))
 

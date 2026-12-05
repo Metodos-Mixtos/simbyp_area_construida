@@ -443,16 +443,24 @@ def _download_sentinel1_single_tile(bbox, bbox_size, time_interval, sh_config, a
         is_timeless=False
     )
     
+    # Promedio temporal: con mosaicking ORBIT se reciben todas las pasadas del periodo
+    # y se promedian en escala lineal (antes de convertir a dB). Sin dato válido -> 0.
     evalscript = """
     //VERSION=3
     function setup() {
         return {
-            input: [{bands: ["VV"], orthorectify: true}],
-            output: [{id: "VV", bands: 1, sampleType: "FLOAT32"}]
+            input: [{bands: ["VV", "dataMask"]}],
+            output: [{id: "VV", bands: 1, sampleType: "FLOAT32"}],
+            mosaicking: "ORBIT"
         };
     }
-    function evaluatePixel(sample) {
-        return {VV: [sample.VV]};
+    function evaluatePixel(samples) {
+        let suma = 0, n = 0;
+        for (let i = 0; i < samples.length; i++) {
+            const s = samples[i];
+            if (s.dataMask === 1 && s.VV > 0) { suma += s.VV; n++; }
+        }
+        return {VV: [n > 0 ? suma / n : 0]};
     }
     """
     
