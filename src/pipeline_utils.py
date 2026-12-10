@@ -26,7 +26,7 @@ from src.aux_utils import export_image, make_relative_path
 from src.config import (
     GCS_OUTPUT_BUCKET, GCS_OUTPUT_PREFIX, URB_PROB,
     BUFFER_CONSTRUCCIONES_METROS, SENTINEL1_RESOLUTION,
-    NDVI_THRESHOLD, CLOUD_THRESHOLD, MIN_AREA_M2, DETECTION_PERCENTILE,
+    NDVI_THRESHOLD, CLOUD_THRESHOLD, CLOUD_SCORE_THRESHOLD, MIN_AREA_M2, DETECTION_PERCENTILE,
     CONSTRUCCIONES_GPKG_DISSOLVE, MALLA_VIAL_GPKG, AEROPUERTO_GPKG,
     BUCKET_BASE_URL
 )
@@ -650,6 +650,29 @@ def filter_polygons_by_ndvi(gdf, fecha_inicio, fecha_fin, ndvi_threshold=0.1, ti
     return _filter_ndvi_by_tiles_spatial(gdf, fecha_inicio, fecha_fin, ndvi_threshold, tiles_info)
 
 
+def _s2_ndvi_despejado(roi, fecha_inicio, fecha_fin):
+    """
+    Colección de NDVI Sentinel-2 con nubes enmascaradas píxel a píxel (Cloud Score+).
+    No descarta escenas completas por nubosidad: usa la parte despejada de cada escena.
+    Retorna (colección NDVI, número de escenas).
+    """
+    s2 = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED') \
+        .filterBounds(roi) \
+        .filterDate(fecha_inicio, fecha_fin)
+    cs = ee.ImageCollection('GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED')
+
+    def ndvi_despejado(image):
+        return image.normalizedDifference(['B8', 'B4']).rename('NDVI') \
+            .updateMask(image.select('cs_cdf').gte(CLOUD_SCORE_THRESHOLD))
+
+    try:
+        n_images = s2.size().getInfo()
+    except Exception as e:
+        print(f"   ⚠️ Error consultando imágenes: {e}")
+        n_images = 0
+    return s2.linkCollection(cs, ['cs_cdf']).map(ndvi_despejado), n_images
+
+
 def _filter_ndvi_simple(gdf, fecha_inicio, fecha_fin, ndvi_threshold):
     """Método simple para pocos polígonos (< 500) - replica notebook exactamente."""
     # Usar bounds en lugar de crear FeatureCollection grande
@@ -666,28 +689,16 @@ def _filter_ndvi_simple(gdf, fecha_inicio, fecha_fin, ndvi_threshold):
     
     print(f"   Ventana temporal ampliada: {periodo_ndvi_start} a {fecha_fin} (3 meses)")
     
-    # Filtrar imágenes por cobertura de nubes
-    s2_collection = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED') \
-        .filterBounds(roi) \
-        .filterDate(periodo_ndvi_start, fecha_fin) \
-        .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', CLOUD_THRESHOLD))
+    # NDVI con nubes enmascaradas por píxel (Cloud Score+)
+    ndvi_collection, n_images = _s2_ndvi_despejado(roi, periodo_ndvi_start, fecha_fin)
+    print(f"   ✅ Imágenes disponibles: {n_images} (máscara de nubes por píxel, cs_cdf >= {CLOUD_SCORE_THRESHOLD})")
     
-    try:
-        n_images = s2_collection.size().getInfo()
-        print(f"   ✅ Imágenes disponibles: {n_images} (umbral nubes < {CLOUD_THRESHOLD}%)")
-    except Exception as e:
-        print(f"   ⚠️ Error consultando imágenes: {e}")
-        n_images = 0
-    
-    if s2_collection is None or n_images == 0:
+    if n_images == 0:
         print(f"   ⚠️ Sin imágenes S2, ELIMINANDO todos los polígonos (sin validación NDVI)")
         return gpd.GeoDataFrame(geometry=[], crs='EPSG:4326')
     
-    # Calcular NDVI mediano
-    def add_ndvi(image):
-        return image.addBands(image.normalizedDifference(['B8', 'B4']).rename('NDVI'))
-    
-    ndvi_median = s2_collection.map(add_ndvi).select('NDVI').median()
+    # Calcular NDVI mediano (solo píxeles despejados)
+    ndvi_median = ndvi_collection.median()
     print(f"   Mosaico NDVI calculado")
     
     # Procesar en batches pequeños
@@ -729,27 +740,16 @@ def _filter_ndvi_by_tiles_spatial(gdf, fecha_inicio, fecha_fin, ndvi_threshold, 
         fecha_inicio_ampliada = fecha_fin_dt - timedelta(days=90)  # 3 meses atrás
         periodo_ndvi_start = fecha_inicio_ampliada.strftime('%Y-%m-%d')
         
-        # Filtrar imágenes por cobertura de nubes
-        s2_collection = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED') \
-            .filterBounds(tile_roi) \
-            .filterDate(periodo_ndvi_start, fecha_fin) \
-            .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', CLOUD_THRESHOLD))
+        # NDVI con nubes enmascaradas por píxel (Cloud Score+)
+        ndvi_collection, n_images = _s2_ndvi_despejado(tile_roi, periodo_ndvi_start, fecha_fin)
         
-        try:
-            n_images = s2_collection.size().getInfo()
-        except:
-            n_images = 0
-        
-        if s2_collection is None or n_images == 0:
+        if n_images == 0:
             # Sin imágenes, ELIMINAR todos (no se puede validar con NDVI)
             print(f"         Sin imágenes S2, ELIMINANDO {len(gdf_tile)} polígonos (sin validación)")
             continue
         
-        # Calcular NDVI para este tile
-        def add_ndvi(image):
-            return image.addBands(image.normalizedDifference(['B8', 'B4']).rename('NDVI'))
-        
-        ndvi_median = s2_collection.map(add_ndvi).select('NDVI').median()
+        # Calcular NDVI mediano para este tile (solo píxeles despejados)
+        ndvi_median = ndvi_collection.median()
         
         # Procesar polígonos del tile en batches
         gdf_filtered = _process_ndvi_batches(gdf_tile, ndvi_median, ndvi_threshold, batch_size=200)

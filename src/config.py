@@ -136,6 +136,10 @@ NDVI_THRESHOLD = 0.1  # < 0.05 = sin vegetación (MÁS ESTRICTO - solo suelo/con
 # Valores más bajos = imágenes más limpias pero menos disponibilidad
 CLOUD_THRESHOLD = 35  # < 35% nubes por imagen
 
+# Máscara de nubes por píxel para el filtro NDVI (Cloud Score+, banda cs_cdf)
+# Se usan solo los píxeles con cs_cdf >= umbral (0 = nube, 1 = despejado)
+CLOUD_SCORE_THRESHOLD = 0.6
+
 # Área mínima para polígonos detectados (metros cuadrados)
 # Filtra ruido: píxeles sueltos y polígonos muy pequeños
 # 100 m² = 1 píxel de 10m × 10m
