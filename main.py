@@ -27,7 +27,7 @@ if credentials_path:
 from src.config import AOI_PATH, SAC_PATH, RESERVA_PATH, EEP_PATH, UPL_PATH, HEADER_IMG1_PATH, HEADER_IMG2_PATH, FOOTER_IMG_PATH, GOOGLE_CLOUD_PROJECT, BASE_PATH, GCS_OUTPUT_BUCKET, GCS_OUTPUT_PREFIX
 from src.aux_utils import authenticate_gee, load_geometry, set_dates, cleanup_temp_data
 from src.stats_utils import calculate_expansion_areas, create_intersections
-from src.pipeline_utils import prepare_folders, process_dynamic_world, build_report, report_filename
+from src.pipeline_utils import prepare_folders, process_dynamic_world, build_report 
 from src.maps_utils import generate_maps
 
 # Suppress warnings
@@ -130,28 +130,19 @@ def main(anio: int, mes: int):
         
         client = storage.Client()
         bucket = client.bucket(gcs_bucket)
-
-        local_paths = []
         for root, dirs_files, files in os.walk(local_folder):
             for file in files:
                 # Saltar archivos excluidos
                 if file in exclude_files:
                     print(f"⏭️ Omitiendo {file} (ya está en GCS)")
                     continue
-                local_paths.append(os.path.join(root, file))
-
-        # El HTML del reporte final se sube de último: simbyp-email-notifications
-        # encola el correo en cuanto ese archivo existe, así que todo lo que
-        # enlaza (JSON, mapa, CSV, GeoJSON) debe estar ya en GCS.
-        final_html = report_filename(anio, mes, "html")
-        local_paths.sort(key=lambda path: os.path.basename(path) == final_html)
-
-        for local_path in local_paths:
-            relative_path = os.path.relpath(local_path, local_folder)
-            gcs_path = os.path.join(gcs_prefix, relative_path).replace("\\", "/")
-            blob = bucket.blob(gcs_path)
-            blob.upload_from_filename(local_path)
-            print(f"✅ Subido {local_path} a gs://{gcs_bucket}/{gcs_path}")
+                    
+                local_path = os.path.join(root, file)
+                relative_path = os.path.relpath(local_path, local_folder)
+                gcs_path = os.path.join(gcs_prefix, relative_path).replace("\\", "/")
+                blob = bucket.blob(gcs_path)
+                blob.upload_from_filename(local_path)
+                print(f"✅ Subido {local_path} a gs://{gcs_bucket}/{gcs_path}")
 
     print("☁️ Subiendo outputs a GCS...")
     fecha_rango = f"{anio}_{mes:02d}"

@@ -87,16 +87,6 @@ def gcs_to_base64_data_uri(gcs_path):
     
     return gcs_path
 
-def report_filename(year, mes_num, ext):
-    """Nombre del reporte final: urban_sprawl_reporte_YYYY_MM.{html,json}.
-
-    Usa el número del mes (no el nombre, que depende del locale) porque
-    simbyp-email-notifications (BuiltAreaMonitorService) busca exactamente
-    este nombre en GCS para encolar el correo mensual.
-    """
-    return f"urban_sprawl_reporte_{year}_{int(mes_num):02d}.{ext}"
-
-
 def build_report(df_path, map_html, header_img1_path, header_img2_path, footer_img_path, output_dir, month, year, mes_num):
     """Genera reporte final en JSON y HTML"""
     df = pd.read_csv(df_path)
@@ -128,8 +118,6 @@ def build_report(df_path, map_html, header_img1_path, header_img2_path, footer_i
         "HEADER_IMG2": gcs_to_base64_data_uri(header_img2_path),
         "FOOTER_IMG": gcs_to_base64_data_uri(footer_img_path),
         "MAP_IFRAME_URL": map_iframe_url,
-        # simbyp-email-notifications no envía el correo si es False
-        "expansion_detectada": True,
         "TOP_UPLS": top_upls,
         "month": month,
         "year": year,
@@ -144,8 +132,8 @@ def build_report(df_path, map_html, header_img1_path, header_img2_path, footer_i
     }
 
 
-    json_path = os.path.join(output_dir, report_filename(year, mes_num, "json"))
-    html_path = os.path.join(output_dir, report_filename(year, mes_num, "html"))
+    json_path = os.path.join(output_dir, f"urban_sprawl_reporte_{year}_{month}.json")
+    html_path = os.path.join(output_dir, f"urban_sprawl_reporte_{year}_{month}.html")
 
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
@@ -165,12 +153,11 @@ def build_no_expansion_report(header_img1_path, header_img2_path, footer_img_pat
         "anio": year,
         "mes_num": f"{mes_num:02d}",
         "expansion_detectada": False,
-        "TOP_UPLS": [],
         "mensaje": "No se detectó expansión urbana significativa en este período"
     }
     
     os.makedirs(output_dir, exist_ok=True)
-    json_path = os.path.join(output_dir, report_filename(year, mes_num, "json"))
+    json_path = os.path.join(output_dir, f"urban_sprawl_reporte_{year}_{month}.json")
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(report_data, f, ensure_ascii=False, indent=2)
     
@@ -250,7 +237,7 @@ def build_no_expansion_report(header_img1_path, header_img2_path, footer_img_pat
 </html>
 """
     
-    html_path = os.path.join(output_dir, report_filename(year, mes_num, "html"))
+    html_path = os.path.join(output_dir, f"urban_sprawl_reporte_{year}_{month}.html")
     with open(html_path, "w", encoding="utf-8") as f:
         f.write(html_content)
     
