@@ -22,6 +22,7 @@ def _read_text(path):
 def render(template_path: Path, data_path: Path, out_path: Path):
     template = _read_text(template_path)
     data = json.loads(_read_text(data_path))
+    data = aplicar_estado_alertas(data)
     html = render_template(template, data)
     if str(out_path).startswith("gs://"):
         # upload to GCS
@@ -34,6 +35,45 @@ def render(template_path: Path, data_path: Path, out_path: Path):
     else:
         out_path.write_text(html, encoding="utf-8")
     return out_path
+
+MENSAJE_SIN_ALERTAS = "Para el periodo {periodo} no se detectaron alertas de expansión urbana en Bogotá."
+DETALLE_SIN_ALERTAS = (
+    "La metodología no identificó nuevas áreas construidas frente al mes anterior; "
+    "por esta razón el reporte no incluye tabla por UPL, mapa ni archivos descargables."
+)
+
+
+def _to_float(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def aplicar_estado_alertas(data: dict) -> dict:
+    """Decide si el reporte muestra el contenido o solo el recuadro de 'sin alertas'.
+
+    Igual que en el reporte de GFW: si no hay UPLs con nueva área construida
+    (TOP_UPLS vacío o con total en cero), se oculta tabla, mapa y descargas y se
+    muestra un recuadro rojo con el mensaje del periodo.
+    """
+    data = dict(data)
+    top_upls = data.get("TOP_UPLS") if isinstance(data.get("TOP_UPLS"), list) else []
+    total_ha = sum(_to_float(row.get("TOTAL_HA")) for row in top_upls)
+
+    if data.get("SIN_DETECCIONES") or total_ha == 0:
+        periodo = data.get("FECHA_REPORTE", "seleccionado")
+        data["TOP_UPLS"] = []
+        data["MOSTRAR_SOLO_MENSAJE_SIN_ALERTAS"] = [{
+            "MENSAJE_ALERTAS": data.get("MENSAJE_ALERTAS") or MENSAJE_SIN_ALERTAS.format(periodo=periodo),
+            "MENSAJE_DETALLE": data.get("MENSAJE_DETALLE") or DETALLE_SIN_ALERTAS,
+        }]
+        data["MOSTRAR_CONTENIDO_ALERTAS"] = []
+    else:
+        data["MOSTRAR_SOLO_MENSAJE_SIN_ALERTAS"] = []
+        data["MOSTRAR_CONTENIDO_ALERTAS"] = [{}]
+    return data
+
 
 def render_template(tpl: str, root: dict) -> str:
     def _render_block(block: str, ctx: dict) -> str:

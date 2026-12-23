@@ -14,6 +14,8 @@ fi
 PROJECT_ID="${1:-${GOOGLE_CLOUD_PROJECT}}"
 REGION="${2:-us-central1}"
 JOB_NAME="simbyp-area-construida"
+# El job (con guiones) usa la imagen simbyp_area_construida (con guion bajo).
+IMAGE_NAME="simbyp_area_construida"
 
 if [ -z "$PROJECT_ID" ]; then
     echo "Usage: ./deploy.sh <PROJECT_ID> [REGION]"
@@ -22,6 +24,8 @@ if [ -z "$PROJECT_ID" ]; then
     echo "Or set GOOGLE_CLOUD_PROJECT in .env file"
     exit 1
 fi
+
+IMAGE="gcr.io/$PROJECT_ID/$IMAGE_NAME:latest"
 
 # Set Google Cloud credentials if available
 if [ ! -z "$GOOGLE_APPLICATION_CREDENTIALS" ] && [ -f "$GOOGLE_APPLICATION_CREDENTIALS" ]; then
@@ -39,19 +43,22 @@ echo ""
 
 # Build and push image
 echo "Building Docker image for linux/amd64..."
-docker build --platform linux/amd64 -t gcr.io/$PROJECT_ID/$JOB_NAME:latest .
+docker build --platform linux/amd64 -t $IMAGE .
 
 echo "Pushing to Google Container Registry..."
-docker push gcr.io/$PROJECT_ID/$JOB_NAME:latest
+docker push $IMAGE
 
 echo ""
 echo "✓ Docker image built and pushed successfully!"
 echo ""
-echo "Next steps - Run in a new terminal with timeout:"
+echo "To point the existing job at the new image:"
+echo "timeout 60 gcloud run jobs update $JOB_NAME --image $IMAGE --region $REGION --quiet"
+echo ""
+echo "Next steps (first-time setup only) - Run in a new terminal with timeout:"
 echo "=============================================="
 echo "timeout 30 gcloud config set project $PROJECT_ID"
 echo "timeout 60 gcloud services enable run.googleapis.com --quiet"
-echo "timeout 60 gcloud run jobs create $JOB_NAME --image gcr.io/$PROJECT_ID/$JOB_NAME:latest --region $REGION --memory 4Gi --cpu 2 --task-timeout 3600s --quiet"
+echo "timeout 60 gcloud run jobs create $JOB_NAME --image $IMAGE --region $REGION --memory 4Gi --cpu 2 --task-timeout 3600s --quiet"
 echo ""
 echo "To create a Cloud Scheduler job that runs on the 1st of every month:"
 echo "=================================================================="

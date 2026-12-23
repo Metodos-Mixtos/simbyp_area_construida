@@ -6,7 +6,21 @@ import ee
 import pandas as pd
 import requests
 from pathlib import Path
-from src.config import GOOGLE_CLOUD_PROJECT
+from src.config import GOOGLE_CLOUD_PROJECT, CLOUD_THRESHOLD, BUCKET_BASE_URL, GCS_OUTPUT_PREFIX
+
+def get_map_url(year: int, month: int) -> str:
+    """
+    Genera la URL completa del mapa de expansión urbana en GCS.
+    
+    Args:
+        year: Año (ej: 2026)
+        month: Mes (ej: 7)
+    
+    Returns:
+        URL completa del mapa (ej: https://storage.googleapis.com/reportes-simbyp/urban_sprawl/2026_07/maps/map_expansion_2026_07.html)
+    """
+    year_month = f"{year}_{month:02d}"
+    return f"{BUCKET_BASE_URL}/urban_sprawl/{year_month}/maps/map_expansion_{year_month}.html"
 
 def _ensure_ee_initialized():
     """
@@ -73,6 +87,55 @@ def sanitize_gdf(gdf):
             gdf[col] = gdf[col].apply(lambda v: str(v) if not isinstance(v, (int, float, str)) else v)
     return gdf
 
+def read_geojson_gcs(path):
+    """
+    Lee un GeoJSON desde una ruta gs:// descargándolo primero a un archivo local,
+    en vez de dejar que GDAL lo lea directamente vía su driver /vsigs/ (gpd.read_file
+    con una ruta gs:// hace esto por debajo). Esa lectura directa depende de que GDAL
+    obtenga un token OAuth2 usando el backend SSL "schannel" de Windows, el cual falla
+    de forma consistente cuando la ruta del proyecto contiene caracteres no-ASCII (p.ej.
+    la tilde en "Métodos" de esta carpeta de OneDrive), con el error:
+    "Fetching OAuth2 access code from auth code failed... schannel: failed to open CA file".
+    Descargar primero con la librería de Google Cloud Storage evita ese código de GDAL.
+    """
+    from src.aux_utils import download_gcs_to_temp
+    local_path = download_gcs_to_temp(path) if str(path).startswith("gs://") else path
+    return gpd.read_file(local_path)
+
+def simplify_gdf_for_map(gdf, tolerance_m=10):
+    """
+    Simplifica la geometría de un GeoDataFrame para reducir su peso al embeberla
+    en un mapa web (json inline). Reproyecta a un CRS métrico (Bogotá, EPSG:3116),
+    aplica shapely.simplify() con tolerancia en metros, y devuelve a EPSG:4326.
+
+    Capas como eep.geojson (Estructura Ecológica Principal) traen un detalle de
+    vértices muchísimo mayor al necesario para visualizarse en un mapa web (llegan
+    a pesar >100MB), lo que hace que el HTML del mapa tarde demasiado en cargar o
+    directamente no cargue. Una tolerancia de 10m es imperceptible al zoom en que
+    se usan estas capas (ciudad/localidad), pero reduce drásticamente el tamaño.
+    """
+    if gdf.empty:
+        return gdf
+    original_crs = gdf.crs
+    gdf_proj = gdf.to_crs(epsg=3116)
+    gdf_proj["geometry"] = gdf_proj.geometry.simplify(tolerance_m, preserve_topology=True)
+    return gdf_proj.to_crs(original_crs)
+
+def get_map_tile_gcs_url(year: int, month: int, tile_filename: str) -> str:
+    """
+    Genera URL de GCS para un tile PNG del mapa.
+    
+    Args:
+        year: Año (ej: 2026)
+        month: Mes (ej: 7)
+        tile_filename: Nombre del archivo (ej: "sentinel_2026-06-30_t1/tile_00.png")
+    
+    Returns:
+        URL completa de GCS (ej: https://storage.googleapis.com/reportes-simbyp/urban_sprawl/2026_07/maps/...)
+    """
+    year_month = f"{year}_{month:02d}"
+    return f"{BUCKET_BASE_URL}/{GCS_OUTPUT_PREFIX}/{year_month}/maps/{tile_filename}"
+
 def get_tiles_from_ee(
     aoi_path: str,
     end_t1: str,
@@ -103,14 +166,12 @@ def get_tiles_from_ee(
                 ee.ImageCollection(col_id)
                 .filterDate(start_ee, end_ee)
                 .filterBounds(geom)
-                .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 30))
+                .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", CLOUD_THRESHOLD))
                 .select(sel)
-                .sort("system:time_start", False)
-                .sort("system:index")
             )
 
-            # Tomar el mosaico más limpio del período
-            image = collection.mosaic().clip(geom)
+            # Tomar la mediana del período (reduce nubes y ruido)
+            image = collection.median().clip(geom)
             return image.getMapId(vis)["tile_fetcher"].url_format
 
     elif dataset == "DW":
@@ -134,11 +195,9 @@ def get_tiles_from_ee(
                 .filterDate(start_ee, end_ee)
                 .filterBounds(geom)
                 .select(sel)
-                .sort("system:time_start", False)
-                .sort("system:index")
             )
 
-            image = collection.mosaic().clip(geom)
+            image = collection.median().clip(geom)
             return image.getMapId(vis)["tile_fetcher"].url_format
 
     else:
@@ -206,14 +265,28 @@ def export_sentinel_as_png(
     # Filtrar tiles que contienen expansión urbana
     if intersections_dir:
         expansion_geoms = []
-        # Buscar archivos de intersecciones (pueden tener año/mes en el nombre)
+        # Buscar archivo principal de construcciones nuevas (new_urban.geojson)
         import glob
-        normal_path = glob.glob(os.path.join(intersections_dir, "new_urban_*_intersections.geojson"))
-        normal_path = normal_path[0] if normal_path else os.path.join(intersections_dir, "new_urban_intersections.geojson")
         
-        if os.path.exists(normal_path):
-            gdf_normal = gpd.read_file(normal_path).to_crs(epsg=4326)
+        # El archivo new_urban.geojson está en el directorio new_constructions/, no en intersections/
+        # intersections_dir = outputs/2025_04/intersections
+        # Necesitamos buscar en outputs/2025_04/new_constructions/new_urban.geojson
+        output_root = os.path.dirname(intersections_dir)  # outputs/2025_04
+        new_constructions_dir = os.path.join(output_root, "new_constructions")
+        new_urban_path = os.path.join(new_constructions_dir, "new_urban.geojson")
+        
+        if os.path.exists(new_urban_path):
+            print(f">> Usando {os.path.basename(new_urban_path)} para filtrar tiles...")
+            gdf_normal = gpd.read_file(new_urban_path).to_crs(epsg=4326)
             expansion_geoms.append(gdf_normal.unary_union)
+        else:
+            # Fallback: buscar archivos de intersecciones
+            normal_path = glob.glob(os.path.join(intersections_dir, "new_urban_*_intersections.geojson"))
+            normal_path = normal_path[0] if normal_path else None
+            
+            if normal_path and os.path.exists(normal_path):
+                gdf_normal = gpd.read_file(normal_path).to_crs(epsg=4326)
+                expansion_geoms.append(gdf_normal.unary_union)
         
         if expansion_geoms:
             # Combinar todas las geometrías de expansión
@@ -271,13 +344,11 @@ def export_sentinel_as_png(
             ee.ImageCollection(col_id)
             .filterDate(start_ee, end_ee)
             .filterBounds(geom)
-            .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 30))
+            .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", CLOUD_THRESHOLD))
             .select(sel)
-            .sort("system:time_start", False)
-            .sort("system:index")
         )
 
-        image = collection.mosaic().clip(geom)
+        image = collection.median().clip(geom)
         
         # Obtener URL con escala de 10m/píxel
         url = image.getThumbURL({
@@ -323,16 +394,44 @@ def export_sentinel_as_png(
         "bounds": [[miny, minx], [maxy, maxx]]  # bounds completos del AOI
     }
 
-def plot_expansion_interactive(intersections_dir, sac_path, reserva_path, eep_path, output_path, month_str, previous_month_str, year, aoi_path=None, tiles_before=None, tiles_current=None, png_images=None):
+def plot_expansion_interactive(intersections_dir, sac_path, reserva_path, eep_path, output_path, month_str, previous_month_str, year, aoi_path=None, tiles_before=None, tiles_current=None, png_images=None, construcciones_path=None, mes=None):
     
-    """Generar mapa interactivo de expansión urbana con folium."""
+    """
+    Generar mapa interactivo de expansión urbana - OPTIMIZADO para PNG.
+    
+    Args:
+        mes: Número de mes (requerido para generar URLs de GCS del mapa)
+    """
+    
+    # Si hay imágenes PNG, usar HTML personalizado en vez de Folium
+    if png_images and "t1_tiles" in png_images and len(png_images["t1_tiles"]) > 0:
+        create_custom_leaflet_map(
+            intersections_dir=intersections_dir,
+            sac_path=sac_path,
+            reserva_path=reserva_path,
+            eep_path=eep_path,
+            output_path=output_path,
+            month_str=month_str,
+            previous_month_str=previous_month_str,
+            year=year,
+            aoi_path=aoi_path,
+            png_images=png_images,
+            construcciones_path=construcciones_path,
+            mes=mes,
+            use_gcs_urls=True  # Habilitar URLs de GCS
+        )
+        return
 
+    # Fallback: usar Folium (para casos sin PNG)
     # Leer y limpiar capas base
-    gdf_sac = sanitize_gdf(gpd.read_file(sac_path).to_crs(epsg=4326))
-    gdf_res = sanitize_gdf(gpd.read_file(reserva_path).to_crs(epsg=4326))
-    gdf_eep = sanitize_gdf(gpd.read_file(eep_path).to_crs(epsg=4326))
+    # Nota: se simplifica la geometría (tolerancia 10m) antes de embeberla en el mapa.
+    # eep.geojson en particular trae un detalle de vértices excesivo (>100MB), lo que
+    # hacía que el HTML del mapa no cargara en el navegador.
+    gdf_sac = simplify_gdf_for_map(sanitize_gdf(read_geojson_gcs(sac_path).to_crs(epsg=4326)))
+    gdf_res = simplify_gdf_for_map(sanitize_gdf(read_geojson_gcs(reserva_path).to_crs(epsg=4326)))
+    gdf_eep = simplify_gdf_for_map(sanitize_gdf(read_geojson_gcs(eep_path).to_crs(epsg=4326)))
 
-    # Filtrar SAC (solo categorías relevantes)
+    # Filtrar SAC
     sac_filtro = [
         "Expansión urbana y asentamientos ilegales",
         "Invasión de áreas protegidas",
@@ -343,55 +442,19 @@ def plot_expansion_interactive(intersections_dir, sac_path, reserva_path, eep_pa
         gdf_sac = gdf_sac[gdf_sac["sac"].isin(sac_filtro)]
 
     # Crear mapa base
-    m = folium.Map(location=[4.65, -74.1], zoom_start=11, tiles="cartodb positron")
+    # Nota: se usa Esri World Gray Canvas en vez de "cartodb positron" (exige API key)
+    # u OpenStreetMap crudo (bloquea con 403 en mapas con muchos tiles simultáneos
+    # como este, que cubre toda Bogotá; ver osm.wiki/Blocked).
+    m = folium.Map(
+        location=[4.65, -74.1],
+        zoom_start=11,
+        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+        attr="Tiles © Esri — Esri, DeLorme, NAVTEQ"
+    )
     
-    #  Definir límites del mapa según las capas disponibles
     gdf_aoi = gpd.read_file(aoi_path).to_crs(epsg=4326)
-    minx, miny, maxx, maxy = gdf_aoi.total_bounds
-    bounds = [[miny, minx], [maxy, maxx]]
     
-    # Capas Sentinel RGB - usar mosaico de tiles PNG si está disponible
-    if png_images and "t1_tiles" in png_images:
-        # Usar rutas ABSOLUTAS para que Folium pueda encontrar los archivos
-        # Luego haremos post-procesamiento del HTML para convertirlas a relativas
-        output_dir = os.path.dirname(output_path)
-        
-        # === PERIODO T1 (mes anterior) - Añadir todos los tiles ===
-        t1_group = folium.FeatureGroup(name=f"Sentinel-2 {previous_month_str} {year}", show=True)
-        
-        for tile in png_images["t1_tiles"]:
-            # Usar ruta ABSOLUTA (Folium las embebe como base64 por defecto, pero las necesita para leerlas)
-            folium.raster_layers.ImageOverlay(
-                image=tile["path"],
-                bounds=tile["bounds"],
-                opacity=1.0,
-                interactive=False,
-                cross_origin=False,
-                zindex=1
-            ).add_to(t1_group)
-        
-        t1_group.add_to(m)
-        
-        # === PERIODO T2 (mes actual) - Añadir todos los tiles ===
-        t2_group = folium.FeatureGroup(name=f"Sentinel-2 {month_str} {year}", show=False)
-        
-        for tile in png_images["t2_tiles"]:
-            # Usar ruta ABSOLUTA
-            folium.raster_layers.ImageOverlay(
-                image=tile["path"],
-                bounds=tile["bounds"],
-                opacity=1.0,
-                interactive=False,
-                cross_origin=False,
-                zindex=1
-            ).add_to(t2_group)
-        
-        t2_group.add_to(m)
-        
-        t2_group.add_to(m)
-        
-    elif tiles_before and tiles_current:
-        # Usar tiles dinámicos de EE
+    if tiles_before and tiles_current:
         folium.TileLayer(
             tiles=tiles_before,
             name=f"Sentinel-2 {previous_month_str} {year}",
@@ -404,64 +467,250 @@ def plot_expansion_interactive(intersections_dir, sac_path, reserva_path, eep_pa
             tiles=tiles_current,
             name=f"Sentinel-2 {month_str} {year}",
             attr="Sentinel-2 EE Mosaic",
-        overlay=True,
+            overlay=True,
+            show=False
+        ).add_to(m)
+
+    if construcciones_path and os.path.exists(construcciones_path):
+        gdf_construcciones = sanitize_gdf(gpd.read_file(construcciones_path).to_crs(epsg=4326))
+        folium.GeoJson(
+            json.loads(gdf_construcciones.to_json()), 
+            name="Expansión del área construida",
+            style_function=lambda x: {
+                "color": "#FF6B00",
+                "weight": 1.5,
+                "fillColor": "#FF6B00",
+                "fillOpacity": 0.4
+            },
+            show=True
+        ).add_to(m)
+    
+    folium.GeoJson(
+        json.loads(gdf_sac.to_json()), 
+        name="Conflictos Socioambientales",
+        style_function=lambda x: {"color": "#E31A1C", "weight": 1, "fillColor": "#E31A1C", "fillOpacity": 0.2}, 
+        show=False
+    ).add_to(m)
+    
+    folium.GeoJson(
+        json.loads(gdf_res.to_json()), 
+        name="Cerros Orientales",
+        style_function=lambda x: {"color": "#073013", "weight": 1, "fillColor": "#073013", "fillOpacity": 0.3}, 
+        show=False
+    ).add_to(m)
+    
+    folium.GeoJson(
+        json.loads(gdf_eep.to_json()), 
+        name="Estructura Ecológica Principal",
+        style_function=lambda x: {"color": "#388900", "weight": 1, "fillColor": "#388900", "fillOpacity": 0.2}, 
         show=False
     ).add_to(m)
 
-    # Capas de expansión urbana
-    # Buscar archivos de intersecciones (pueden tener año/mes en el nombre)
-    import glob
-    normal_path = glob.glob(os.path.join(intersections_dir, "new_urban_*_intersections.geojson"))
-    normal_path = normal_path[0] if normal_path else os.path.join(intersections_dir, "new_urban_intersections.geojson")
-    if os.path.exists(normal_path):
-        gdf_norm = sanitize_gdf(gpd.read_file(normal_path).to_crs(epsg=4326))
-        folium.GeoJson(json.loads(gdf_norm.to_json()), name="Expansión del área construida",
-                       style_function=lambda x: {"color": "orange", "weight": 1.5, "fillOpacity": 0.05}).add_to(m)
-        
-    # Capas base (SAC, Reserva, EEP)
-    folium.GeoJson(json.loads(gdf_sac.to_json()), name="Conflictos Socioambientales",
-                   style_function=lambda x: {"color": "#E31A1C", "weight": 1}, show=False).add_to(m)
-    folium.GeoJson(json.loads(gdf_res.to_json()), name="Cerros Orientales",
-                   style_function=lambda x: {"color": "#073013", "weight": 1}, show=False).add_to(m)
-    folium.GeoJson(json.loads(gdf_eep.to_json()), name="Estructura Ecológica Principal",
-                   style_function=lambda x: {"color": "#388900", "weight": 1}, show=False).add_to(m)
-
-    # Control de capas
     folium.LayerControl(collapsed=False).add_to(m)
     m.save(output_path)
+    print(f"   ✅ Mapa guardado: {output_path}")
+
+
+def create_custom_leaflet_map(intersections_dir, sac_path, reserva_path, eep_path, output_path, month_str, previous_month_str, year, aoi_path, png_images, construcciones_path, mes=None, use_gcs_urls=False):
+    """
+    Crear mapa HTML personalizado con Leaflet para manejar PNG eficientemente.
     
-    # Post-procesamiento: convertir rutas absolutas embebidas a rutas relativas
-    if png_images and "t1_tiles" in png_images:
-        output_dir = os.path.dirname(output_path)
-        
-        # Leer el HTML generado
-        with open(output_path, 'r', encoding='utf-8') as f:
-            html_content = f.read()
-        
-        # Reemplazar rutas absolutas por relativas
-        for tile in png_images["t1_tiles"] + png_images["t2_tiles"]:
-            abs_path = tile["path"]
-            rel_path = os.path.relpath(abs_path, output_dir).replace("\\", "/")
-            
-            # Folium puede embedder como base64 o como ruta, buscar ambos patrones
-            # Patrón 1: url("file:///C:/ruta/absoluta/tile.png")
-            html_content = html_content.replace(f'file:///{abs_path.replace(chr(92), "/")}', rel_path)
-            html_content = html_content.replace(abs_path.replace("\\", "/"), rel_path)
-            html_content = html_content.replace(abs_path, rel_path)
-        
-        # Guardar el HTML modificado
-        with open(output_path, 'w', encoding='utf-8') as f:
-            f.write(html_content)
+    Args:
+        use_gcs_urls: Si True, genera URLs de GCS en lugar de rutas relativas
+        mes: Número de mes (requerido si use_gcs_urls=True)
+    """
     
-def generate_maps(aoi_path, bounds_prev, bounds_curr, dirs, month_str, previous_month_str, year, mes, sac, reserva, eep):
-    """Genera mosaicos Sentinel y mapa interactivo usando PNG estáticos (optimizado)"""
+    # Leer capas GeoJSON
+    # Nota: se simplifica la geometría (tolerancia 10m) antes de embeberla en el mapa.
+    # eep.geojson en particular trae un detalle de vértices excesivo (>100MB), lo que
+    # hacía que el HTML del mapa no cargara en el navegador.
+    gdf_sac = simplify_gdf_for_map(sanitize_gdf(read_geojson_gcs(sac_path).to_crs(epsg=4326)))
+    gdf_res = simplify_gdf_for_map(sanitize_gdf(read_geojson_gcs(reserva_path).to_crs(epsg=4326)))
+    gdf_eep = simplify_gdf_for_map(sanitize_gdf(read_geojson_gcs(eep_path).to_crs(epsg=4326)))
+    
+    # Filtrar SAC
+    sac_filtro = [
+        "Expansión urbana y asentamientos ilegales",
+        "Invasión de áreas protegidas",
+        "Ocupación por habitante de calle y cambuches",
+        "Zonas con riesgo de remoción en masa, flujos y receptaciones"
+    ]
+    if "sac" in gdf_sac.columns:
+        gdf_sac = gdf_sac[gdf_sac["sac"].isin(sac_filtro)]
+    
+    # Construcciones nuevas
+    construcciones_geojson = "{}"
+    if construcciones_path and os.path.exists(construcciones_path):
+        gdf_construcciones = sanitize_gdf(gpd.read_file(construcciones_path).to_crs(epsg=4326))
+        construcciones_geojson = gdf_construcciones.to_json()
+    
+    # Generar URLs para tiles PNG (locales o GCS)
+    output_dir = os.path.dirname(output_path)
+    t1_tiles_js = []
+    t2_tiles_js = []
+    
+    if use_gcs_urls and mes is not None:
+        # Usar URLs de GCS para los tiles
+        for i, tile in enumerate(png_images["t1_tiles"]):
+            # Obtener el nombre de la carpeta sentinel (ej: sentinel_2026-06-30_t1)
+            tile_dir = os.path.basename(os.path.dirname(tile["path"]))
+            tile_filename = os.path.basename(tile["path"])
+            gcs_url = get_map_tile_gcs_url(year, mes, f"{tile_dir}/{tile_filename}")
+            b = tile["bounds"]
+            t1_tiles_js.append(f"L.imageOverlay('{gcs_url}', [[{b[0][0]}, {b[0][1]}], [{b[1][0]}, {b[1][1]}]])")
+        
+        for i, tile in enumerate(png_images["t2_tiles"]):
+            tile_dir = os.path.basename(os.path.dirname(tile["path"]))
+            tile_filename = os.path.basename(tile["path"])
+            gcs_url = get_map_tile_gcs_url(year, mes, f"{tile_dir}/{tile_filename}")
+            b = tile["bounds"]
+            t2_tiles_js.append(f"L.imageOverlay('{gcs_url}', [[{b[0][0]}, {b[0][1]}], [{b[1][0]}, {b[1][1]}]])")
+        
+        print(f"   📍 Usando URLs de GCS para tiles PNG")
+    else:
+        # Usar rutas relativas locales (comportamiento original)
+        for tile in png_images["t1_tiles"]:
+            rel_path = os.path.relpath(tile["path"], output_dir).replace("\\", "/")
+            b = tile["bounds"]
+            t1_tiles_js.append(f"L.imageOverlay('{rel_path}', [[{b[0][0]}, {b[0][1]}], [{b[1][0]}, {b[1][1]}]])")
+        
+        for tile in png_images["t2_tiles"]:
+            rel_path = os.path.relpath(tile["path"], output_dir).replace("\\", "/")
+            b = tile["bounds"]
+            t2_tiles_js.append(f"L.imageOverlay('{rel_path}', [[{b[0][0]}, {b[0][1]}], [{b[1][0]}, {b[1][1]}]])")
+
+    t1_tiles_layers = ',\n            '.join(t1_tiles_js)
+    t2_tiles_layers = ',\n            '.join(t2_tiles_js)
+    
+    # URL del mapa interactivo en GCS
+    map_url = get_map_url(year, mes) if mes else ""
+    map_url_comment = f"<!-- Mapa alojado en: {map_url} -->" if map_url else ""
+    
+    # HTML template completo
+    html_content = f'''<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>Mapa de Expansión Urbana - {month_str} {year}</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <style>
+        body {{ margin: 0; padding: 0; }}
+        #map {{ position: absolute; top: 0; bottom: 0; width: 100%; }}
+    </style>
+</head>
+<body>
+    {map_url_comment}
+    <div id="map"></div>
+    <script>
+        var map = L.map('map').setView([4.65, -74.1], 11);
+        
+        // Mapa base
+        // Nota: se usa Esri World Gray Canvas en vez de CARTO (exige API key) u
+        // OpenStreetMap crudo (bloquea con 403 en mapas con muchos tiles simultáneos
+        // como este, que cubre toda Bogotá; ver osm.wiki/Blocked).
+        var baseLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{{z}}/{{y}}/{{x}}', {{
+            attribution: 'Tiles © Esri — Esri, DeLorme, NAVTEQ',
+            maxZoom: 16
+        }}).addTo(map);
+        
+        // Sentinel-2 periodo anterior (T1)
+        var sentinel_t1 = L.layerGroup([
+            {t1_tiles_layers}
+        ]).addTo(map);
+        
+        // Sentinel-2 periodo actual (T2)
+        var sentinel_t2 = L.layerGroup([
+            {t2_tiles_layers}
+        ]);
+        
+        // Expansión urbana (construcciones nuevas)
+        var expansion_layer = L.geoJSON({construcciones_geojson}, {{
+            style: {{
+                color: '#FF6B00',
+                weight: 1.5,
+                fillColor: '#FF6B00',
+                fillOpacity: 0.4
+            }}
+        }}).addTo(map);
+        
+        // SAC
+        var sac_layer = L.geoJSON({gdf_sac.to_json()}, {{
+            style: {{
+                color: '#E31A1C',
+                weight: 1,
+                fillColor: '#E31A1C',
+                fillOpacity: 0.2
+            }}
+        }});
+        
+        // Cerros Orientales
+        var cerros_layer = L.geoJSON({gdf_res.to_json()}, {{
+            style: {{
+                color: '#073013',
+                weight: 1,
+                fillColor: '#073013',
+                fillOpacity: 0.3
+            }}
+        }});
+        
+        // EEP
+        var eep_layer = L.geoJSON({gdf_eep.to_json()}, {{
+            style: {{
+                color: '#388900',
+                weight: 1,
+                fillColor: '#388900',
+                fillOpacity: 0.2
+            }}
+        }});
+        
+        // Control de capas
+        var baseMaps = {{
+            "Esri Light Gray": baseLayer
+        }};
+        
+        var overlayMaps = {{
+            "Sentinel-2 {previous_month_str} {year}": sentinel_t1,
+            "Sentinel-2 {month_str} {year}": sentinel_t2,
+            "Expansión del área construida": expansion_layer,
+            "Conflictos Socioambientales": sac_layer,
+            "Cerros Orientales": cerros_layer,
+            "Estructura Ecológica Principal": eep_layer
+        }};
+        
+        L.control.layers(baseMaps, overlayMaps, {{collapsed: false}}).addTo(map);
+    </script>
+</body>
+</html>'''
+    
+    # Guardar HTML
+    with open(output_path, 'w', encoding='utf-8') as f:
+        f.write(html_content)
+    
+    print(f"   ✅ Mapa personalizado guardado: {output_path}")
+    print(f"   ✅ {len(png_images['t1_tiles'])} tiles T1 + {len(png_images['t2_tiles'])} tiles T2")
+    if mes:
+        print(f"   🌐 URL en GCS: {get_map_url(year, mes)}")
+
+
+
+def generate_maps(aoi_path, bounds_prev, bounds_curr, dirs, month_str, previous_month_str, year, mes, sac, reserva, eep, construcciones_path=None):
+    """
+    Genera mosaicos Sentinel y mapa interactivo usando PNG estáticos (optimizado).
+    
+    Integración con GCS:
+    - Genera URLs de GCS para los tiles PNG del mapa interactivo
+    - El mapa se puede alojar en https://storage.googleapis.com/reportes-simbyp/
+    - Los tiles se referencian directamente desde GCS
+    """
     # Exportar imágenes Sentinel como PNG (solo tiles con expansión urbana)
     png_images = export_sentinel_as_png(
         aoi_path=aoi_path,
         end_t1=bounds_prev.strftime("%Y-%m-%d"),
         end_t2=bounds_curr.strftime("%Y-%m-%d"),
         output_dir=dirs["maps"],
-        intersections_dir=dirs["intersections"],  # Pasar directorio para filtrar tiles
+        intersections_dir=dirs["intersections"],
         lookback_days=365
     )
 
@@ -476,6 +725,10 @@ def generate_maps(aoi_path, bounds_prev, bounds_curr, dirs, month_str, previous_
         month_str=month_str, 
         previous_month_str=previous_month_str,
         year=year,
-        png_images=png_images
+        png_images=png_images,
+        construcciones_path=construcciones_path,
+        mes=mes  # Pasar mes para generar URLs de GCS
     )
     return map_html
+
+
