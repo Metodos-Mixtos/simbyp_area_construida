@@ -45,6 +45,12 @@ Este proyecto analiza la expansión urbana mensual en el área de Bogotá median
 - ✅ **Análisis temporal** detecta cambios reales (robusto)
 - ✅ **Sin clasificación directa** (más confiable que umbrales VV/VH)
 
+## Diagrama de Arquitectura
+
+![Arquitectura de simbyp_area_construida](docs/architecture-preview.png)
+
+Diagrama interactivo (zoom, temas, exportación): [`docs/architecture.html`](docs/architecture.html) — generado con [Archify](https://github.com/tt-a1i/archify).
+
 ## Características
 
 - Procesamiento automatizado mensual
