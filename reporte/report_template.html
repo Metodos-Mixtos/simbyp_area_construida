@@ -24,6 +24,8 @@
     iframe {width: 100%; height: 600px; border: none; margin-top: 1rem;}
     .note {font-size: 11pt; color: #555;}
     section { margin-bottom:3rem; }
+    .card--sin-alertas { background:#FDECEA; border:2px solid #C62828; border-left:8px solid #C62828; border-radius:6px; padding:1.25rem 1.5rem; margin:1.5rem 0; color:#8F0000; font-size:16px; font-weight:bold; text-align:center; }
+    .card--sin-alertas .detalle { display:block; margin-top:.4rem; font-size:13px; font-weight:normal; color:#5a1a1a; }
   </style>
 </head>
 <body>
@@ -36,6 +38,13 @@
     <div class="note">{{FECHA_REPORTE}}</div> 
 
     <h2>Resumen</h2>
+    {{#MOSTRAR_SOLO_MENSAJE_SIN_ALERTAS}}
+    <div class="card--sin-alertas" role="alert">
+      &#9888; {{MENSAJE_ALERTAS}}
+      <span class="detalle">{{MENSAJE_DETALLE}}</span>
+    </div>
+    {{/MOSTRAR_SOLO_MENSAJE_SIN_ALERTAS}}
+    {{#MOSTRAR_CONTENIDO_ALERTAS}}
     A continuación, se muestran las cinco Unidades de Planeamiento Local (UPLs) con mayor aumento del área construida en áreas con restricciones para la construcción, el periodo seleccionado. 
     <table>
       <tr><th>UPL</th><th>Nueva área construida en áreas no permitidas (ha)</th><th>Total de nueva área construida (ha)</th></tr>
@@ -50,6 +59,7 @@
     <iframe src="{{MAP_IFRAME_URL}}" width="100%" height="600px" frameborder="0"></iframe>
     <p style="font-size:12px; color:#555; margin-top:8px;">{{FUENTE}}</p>
     </section>
+    {{/MOSTRAR_CONTENIDO_ALERTAS}}
 
     <div class="card">
       <h2>Metodología</h2>
@@ -79,6 +89,7 @@
       <div class="note">Para más información sobre los datos <a href="https://sentinels.copernicus.eu/web/sentinel/user-guides/sentinel-1-sar" target="_blank" rel="noopener noreferrer">Sentinel-1</a></div>
     </div>
 
+    {{#MOSTRAR_CONTENIDO_ALERTAS}}
     <section id="descargas">
       <div class="card">
         <h2>Archivos descargables</h2>
@@ -91,6 +102,7 @@
         </ul>
       </div>
     </section>
+    {{/MOSTRAR_CONTENIDO_ALERTAS}}
   </div>
   
   <footer class="banner">

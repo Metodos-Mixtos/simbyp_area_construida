@@ -1522,10 +1522,16 @@ def build_report(df_path, map_html, header_img1_path, header_img2_path, footer_i
 
 
 def build_no_expansion_report(header_img1_path, header_img2_path, footer_img_path, output_dir, month, year, mes_num, custom_message=None):
-    """Genera reporte cuando no hay expansion, manteniendo el formato visual consistente."""
+    """Genera el reporte cuando no hay detecciones, con la misma plantilla del reporte normal.
+
+    La plantilla muestra un recuadro rojo con el mensaje del periodo y oculta la
+    tabla por UPL, el mapa y los archivos descargables (ver aplicar_estado_alertas
+    en reporte/render_report.py).
+    """
     from pathlib import Path
     from urllib.parse import quote
-    
+    from reporte.render_report import render_template, aplicar_estado_alertas
+
     def get_image_url(gcs_path):
         """Convierte ruta GCS a URL pública."""
         if gcs_path and gcs_path.startswith('gs://'):
@@ -1536,76 +1542,26 @@ def build_no_expansion_report(header_img1_path, header_img2_path, footer_img_pat
         elif gcs_path and os.path.exists(gcs_path):
             return Path(gcs_path).name
         return ""
-    
-    header1_url = get_image_url(header_img1_path)
-    header2_url = get_image_url(header_img2_path)
-    footer_url = get_image_url(footer_img_path)
-    
-    mensaje = custom_message or "Para este periodo no se detectaron nuevas construcciones bajo esta metodología."
-    
-    html_content = f"""<!doctype html>
-<html lang="es">
-<head>
-  <meta charset="utf-8">
-  <title>Reporte de Expansión Urbana - {month} {year}</title>
-  <style>
-    * {{ box-sizing: border-box; }}
-    body {{ margin:0; padding:0; background:white; color:#1a1a1a; font-family: Arial, sans-serif; font-size: 14px; line-height: 1.6; }}
-    header.banner {{ background:#e3351f; width:100%; margin:0; padding:1.5rem 0; display:flex; justify-content:space-between; align-items:center; box-sizing:border-box; }}
-    header.banner img {{ height:70px; margin:0 2rem; }}
-    footer.banner {{ background:#e3351f; width:100%; margin:0; padding:1.5rem 0; text-align:center; display:block; box-sizing:border-box; position:relative; left:0; right:0; }}
-    footer.banner img {{ height:70px; }}
-    .wrap {{max-width: 1000px; margin: 0 auto; padding: 2rem; padding-bottom:0;}}
-    h1 {{font-size: 22pt; font-weight: bold; text-align: center;}}
-    .note {{font-size: 11pt; color: #555; text-align: center;}}
-    h2 {{color: #8F0000; margin-top: 2rem;}}
-    .card {{ background:#fafafa; border:1px solid #ddd; border-radius:6px; padding:1rem; margin-bottom:1rem; }}
-    .card p {{ text-align: justify; }}
-    .card--alert {{ background:#FFD4D4; border:2px solid #8F0000; border-radius:6px; padding:2rem; margin:2rem 0; text-align:center; }}
-    .card--alert p {{ font-size: 14px; font-weight: 400; color: #1a1a1a; margin:0; }}
-    section {{ margin-bottom:3rem; }}
-  </style>
-</head>
-<body>
-  <header class="banner">
-    <img src="{header1_url}" alt="Aquí sí pasa Bogotá">
-    <img src="{header2_url}" alt="Bogotá">
-  </header>
-  <div class="wrap">
-    <h1>Reporte mensual de expansión urbana en Bogotá</h1>
-    <div class="note">{month} {year}</div> 
 
-    <h2>Resumen</h2>
-    <div class="card--alert">
-      <p>{mensaje}</p>
-    </div>
+    template_data = {
+        "TITULO": f"Reporte de Expansión Urbana - {month} {year}",
+        "FECHA_REPORTE": f"{month} {year}",
+        "HEADER_IMG1": get_image_url(header_img1_path),
+        "HEADER_IMG2": get_image_url(header_img2_path),
+        "FOOTER_IMG": get_image_url(footer_img_path),
+        "TOP_UPLS": [],
+        "SIN_DETECCIONES": True,
+    }
+    if custom_message:
+        template_data["MENSAJE_ALERTAS"] = custom_message
 
-    <div class="card">
-      <h2>Metodología</h2>
-      <p>Para la detección de nuevas construcciones se utiliza un enfoque de análisis temporal con radar Sentinel-1 (banda VV) y validación óptica con Sentinel-2 (índice NDVI calculado), procesados mediante Google Earth Engine y Sentinel Hub.</p>
-      <p>El proceso consta de los siguientes pasos:</p>
-      <ol>
-        <li><strong>Descarga de imágenes Sentinel-1 SAR (banda VV):</strong> Se obtienen imágenes del mes actual y del mes anterior para calcular la diferencia temporal.</li>
-        <li><strong>Cálculo de diferencia temporal (Δ VV):</strong> Se identifica el incremento de retrodispersión radar entre ambos periodos.</li>
-        <li><strong>Detección de cambios significativos:</strong> Se aplica un umbral en el percentil 99 de las diferencias para identificar zonas con cambios relevantes.</li>
-        <li><strong>Vectorización:</strong> Las áreas detectadas se convierten en polígonos geográficos.</li>
-        <li><strong>Filtro de vegetación (NDVI):</strong> Se descarta vegetación usando índice NDVI < 0.1 de Sentinel-2.</li>
-        <li><strong>Exclusión de construcciones existentes:</strong> Se eliminan polígonos que intersectan con el catastro de construcciones, malla vial y aeropuerto de Bogotá.</li>
-      </ol>
-      <p>El resultado final identifica nuevas construcciones en áreas previamente no construidas, con una resolución espacial de 10 metros.</p>
-      <div class="note">Para más información sobre los datos <a href="https://sentinels.copernicus.eu/copernicus/sentinel-1" target="_blank"> Sentinel-1</a></div>
-    </div>
-  </div>
-  
-  <footer class="banner">
-    <img src="{footer_url}" alt="Secretaría de Planeación">
-  </footer>
-</body>
-</html>"""
-    
+    template_path = Path(__file__).parent.parent / "reporte" / "report_template.html"
+    template = template_path.read_text(encoding="utf-8")
+    html_content = render_template(template, aplicar_estado_alertas(template_data))
+
     html_path = os.path.join(output_dir, f"urban_sprawl_reporte_{year}_{mes_num:02d}.html")
     with open(html_path, "w", encoding="utf-8") as f:
         f.write(html_content)
-    
+
     print(f"✅ Reporte sin expansión generado: {html_path}")
     return html_path

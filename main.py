@@ -81,6 +81,68 @@ def main(anio: int, mes: int):
     fecha_rango = f"{anio}_{mes:02d}"
     OUTPUT_FOLDER = os.path.join(BASE_PATH, "urban_sprawl", "outputs", fecha_rango)
 
+    # === Publicación (GCS + base de datos) ===
+    def publicar(report_local_path, top_upls_for_log, map_generado):
+        """Sube la carpeta de outputs a GCS y registra el reporte en reports_sent."""
+        def upload_folder_to_gcs(local_folder, gcs_bucket, gcs_prefix):
+            # Archivos que NO deben subirse
+            exclude_patterns = [
+                'dw_and_sar', 'dw_only', 'sar_only', '_sar.csv',  # Legacy Dynamic World
+                'urban_sprawl_reporte.json',  # Archivos JSON temporales del renderizado
+                'urban_sprawl_reporte_temp.json'  # Otros temporales
+            ]
+        
+            client = storage.Client()
+            bucket = client.bucket(gcs_bucket)
+            for root, dirs_files, files in os.walk(local_folder):
+                for file in files:
+                    # Saltar archivos excluidos
+                    if any(pattern in file for pattern in exclude_patterns):
+                        print(f"[SKIP] Omitiendo {file} (excluido)")
+                        continue
+                    
+                    local_path = os.path.join(root, file)
+                    relative_path = os.path.relpath(local_path, local_folder)
+                    gcs_path = os.path.join(gcs_prefix, relative_path).replace("\\", "/")
+                    blob = bucket.blob(gcs_path)
+                    blob.upload_from_filename(local_path)
+                    print(f"✅ Subido {local_path} a gs://{gcs_bucket}/{gcs_path}")
+
+        print("[GCS] Subiendo outputs a GCS...")
+        upload_folder_to_gcs(OUTPUT_FOLDER, GCS_OUTPUT_BUCKET, f"{GCS_OUTPUT_PREFIX}/{fecha_rango}")
+
+        if db_logging_enabled:
+            try:
+                report_filename = f"urban_sprawl_reporte_{anio}_{mes:02d}.html"
+                if report_local_path:
+                    report_filename = os.path.basename(report_local_path)
+
+                report_url = (
+                    f"https://storage.googleapis.com/{GCS_OUTPUT_BUCKET}/"
+                    f"{GCS_OUTPUT_PREFIX}/{fecha_rango}/reportes/{report_filename}"
+                )
+                map_url = get_map_url(anio, mes) if map_generado else None
+
+                report_id = ReportLogger.log_report(
+                    alert_type="monthly_built_area",
+                    report_title=f"Reporte Mensual - Area Construida {month_str} {anio}",
+                    report_url=report_url,
+                    report_date=date(anio, mes, 1),
+                    gcs_bucket=GCS_OUTPUT_BUCKET,
+                    gcs_prefix=GCS_OUTPUT_PREFIX,
+                    year=anio,
+                    month=mes,
+                    top_upls=top_upls_for_log,
+                    map_url=map_url,
+                )
+
+                if report_id:
+                    logger.info("Report logged to reports_sent with ID: %s", report_id)
+                else:
+                    logger.warning("Report generated but failed to log in reports_sent.")
+            except Exception as exc:
+                logger.error("Unexpected error logging report to database: %s", exc, exc_info=True)
+
     # === Autenticación y carga del AOI ===
     authenticate_gee(project=GOOGLE_CLOUD_PROJECT)
     print(f"Debug: AOI_PATH = {AOI_PATH}")
@@ -124,7 +186,7 @@ def main(anio: int, mes: int):
             print(f"\n[RESULTADO] No se detectaron construcciones nuevas para {month_str} {anio}")
             print(f"📄 Generando reporte sin expansión...")
             from src.pipeline_utils import build_no_expansion_report
-            build_no_expansion_report(
+            report_local_path = build_no_expansion_report(
                 header_img1_path=HEADER_IMG1_PATH,
                 header_img2_path=HEADER_IMG2_PATH,
                 footer_img_path=FOOTER_IMG_PATH,
@@ -133,7 +195,8 @@ def main(anio: int, mes: int):
                 year=anio,
                 mes_num=mes
             )
-            # Limpiar y salir
+            # Publicar el reporte aunque no haya detecciones (antes se salía sin subirlo)
+            publicar(report_local_path, [], map_generado=False)
             cleanup_temp_data()
             return
             
@@ -250,66 +313,10 @@ def main(anio: int, mes: int):
             mes_num=mes
         )
 
-    # === Subir carpeta completa a GCS ===
-    def upload_folder_to_gcs(local_folder, gcs_bucket, gcs_prefix):
-        # Archivos que NO deben subirse
-        exclude_patterns = [
-            'dw_and_sar', 'dw_only', 'sar_only', '_sar.csv',  # Legacy Dynamic World
-            'urban_sprawl_reporte.json',  # Archivos JSON temporales del renderizado
-            'urban_sprawl_reporte_temp.json'  # Otros temporales
-        ]
-        
-        client = storage.Client()
-        bucket = client.bucket(gcs_bucket)
-        for root, dirs_files, files in os.walk(local_folder):
-            for file in files:
-                # Saltar archivos excluidos
-                if any(pattern in file for pattern in exclude_patterns):
-                    print(f"[SKIP] Omitiendo {file} (excluido)")
-                    continue
-                    
-                local_path = os.path.join(root, file)
-                relative_path = os.path.relpath(local_path, local_folder)
-                gcs_path = os.path.join(gcs_prefix, relative_path).replace("\\", "/")
-                blob = bucket.blob(gcs_path)
-                blob.upload_from_filename(local_path)
-                print(f"✅ Subido {local_path} a gs://{gcs_bucket}/{gcs_path}")
-
-    print("[GCS] Subiendo outputs a GCS...")
-    fecha_rango = f"{anio}_{mes:02d}"
-    upload_folder_to_gcs(OUTPUT_FOLDER, GCS_OUTPUT_BUCKET, f"{GCS_OUTPUT_PREFIX}/{fecha_rango}")
-
-    if db_logging_enabled:
-        try:
-            report_filename = f"urban_sprawl_reporte_{anio}_{mes:02d}.html"
-            if report_local_path:
-                report_filename = os.path.basename(report_local_path)
-
-            report_url = (
-                f"https://storage.googleapis.com/{GCS_OUTPUT_BUCKET}/"
-                f"{GCS_OUTPUT_PREFIX}/{fecha_rango}/reportes/{report_filename}"
-            )
-            map_url = get_map_url(anio, mes)
-
-            report_id = ReportLogger.log_report(
-                alert_type="monthly_built_area",
-                report_title=f"Reporte Mensual - Area Construida {month_str} {anio}",
-                report_url=report_url,
-                report_date=date(anio, mes, 1),
-                gcs_bucket=GCS_OUTPUT_BUCKET,
-                gcs_prefix=GCS_OUTPUT_PREFIX,
-                year=anio,
-                month=mes,
-                top_upls=top_upls_for_log,
-                map_url=map_url,
-            )
-
-            if report_id:
-                logger.info("Report logged to reports_sent with ID: %s", report_id)
-            else:
-                logger.warning("Report generated but failed to log in reports_sent.")
-        except Exception as exc:
-            logger.error("Unexpected error logging report to database: %s", exc, exc_info=True)
+    # === Publicar en GCS y registrar en reports_sent ===
+    # Si no hubo detecciones, top_upls queda vacío: el notificador lo interpreta
+    # como "sin expansión" y no envía el correo ese mes (igual que GFW).
+    publicar(report_local_path, top_upls_for_log, map_generado=bool(map_html))
 
     print("✅ Proceso completo. Archivos guardados en:")
     print(f"   - Local: {OUTPUT_FOLDER}")
